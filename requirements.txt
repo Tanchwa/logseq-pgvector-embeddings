@@ -1,0 +1,7 @@
+langchain-postgres
+psycopg[binary]
+langchain-community
+langchain-text-splitters
+langchain-ollama
+pypdf
+docx2txt

@@ -1,0 +1,88 @@
+name: "Logseq pgvector Embeddings"
+description: >
+  Parses a Logseq graph (markdown pages, optional PDF/DOCX assets) into
+  block-aware chunks, embeds them with an Ollama model, and upserts the
+  result into a PostgreSQL + pgvector collection. Runs entirely against
+  whatever repo checkout the calling workflow provides -- this action has
+  no knowledge of your graph's content.
+author: "Tanchwa"
+
+inputs:
+  logseq-path:
+    description: "Path to the Logseq pages/ directory, relative to the calling workflow's workspace."
+    required: true
+  assets-path:
+    description: "Path to the Logseq assets/ directory (PDF/DOCX). Leave empty to skip asset parsing."
+    required: false
+    default: ""
+  pgvector-connection-string:
+    description: "PostgreSQL + pgvector connection string, e.g. postgresql+psycopg://user:pass@host:5432/dbname. Pass via a secret."
+    required: true
+  collection-name:
+    description: "pgvector collection name."
+    required: false
+    default: "logseq_notes"
+  embed-model:
+    description: "Ollama embedding model to use."
+    required: false
+    default: "nomic-embed-text"
+  ollama-host:
+    description: "Base URL of the Ollama server to use for embeddings."
+    required: false
+    default: "http://localhost:11434"
+  manage-ollama:
+    description: >
+      If "true", install Ollama and pull embed-model on the runner before embedding,
+      then use it at ollama-host (default localhost). Set to "false" if you already
+      have an Ollama server reachable at ollama-host and want to skip setup.
+    required: false
+    default: "true"
+
+outputs:
+  chunk-count:
+    description: "Number of chunks (page blocks + asset chunks) indexed in this run."
+    value: ${{ steps.build.outputs.chunk-count }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install Python dependencies
+      shell: bash
+      run: pip install -r "${{ github.action_path }}/requirements.txt"
+
+    - name: Install Ollama and pull embedding model
+      if: inputs.manage-ollama == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        curl -fsSL https://ollama.com/install.sh | sh
+        ollama serve &
+        for i in $(seq 1 30); do
+          if curl -fsS "${{ inputs.ollama-host }}/api/tags" >/dev/null 2>&1; then
+            break
+          fi
+          echo "Waiting for Ollama to start... ($i/30)"
+          sleep 2
+        done
+        ollama pull "${{ inputs.embed-model }}"
+
+    - name: Build and upsert embeddings
+      id: build
+      shell: bash
+      env:
+        LOGSEQ_PATH: ${{ inputs.logseq-path }}
+        ASSETS_PATH: ${{ inputs.assets-path }}
+        PGVECTOR_CONNECTION_STRING: ${{ inputs.pgvector-connection-string }}
+        PGVECTOR_COLLECTION_NAME: ${{ inputs.collection-name }}
+        OLLAMA_EMBED_MODEL: ${{ inputs.embed-model }}
+        OLLAMA_HOST: ${{ inputs.ollama-host }}
+      run: python "${{ github.action_path }}/build_embeddings.py"
+
+branding:
+  icon: "share-2"
+  color: "blue"
