@@ -18,11 +18,13 @@ Configuration is via environment variables (set by action.yml from its inputs):
   PGVECTOR_COLLECTION_NAME     default: "logseq_notes"
   OLLAMA_EMBED_MODEL           default: "nomic-embed-text"
   OLLAMA_HOST                  default: "http://localhost:11434"
+  EMBED_BATCH_SIZE             default: 256 (chunks per embed + insert batch)
 """
 
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 from langchain_postgres import PGVector
@@ -37,6 +39,7 @@ COLLECTION_NAME = os.environ.get("PGVECTOR_COLLECTION_NAME", "logseq_notes")
 CONNECTION_STRING = os.environ.get("PGVECTOR_CONNECTION_STRING")
 EMBED_MODEL = os.environ.get("OLLAMA_EMBED_MODEL", "nomic-embed-text")
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+BATCH_SIZE = int(os.environ.get("EMBED_BATCH_SIZE") or 256)
 GITHUB_OUTPUT = os.environ.get("GITHUB_OUTPUT")
 
 ASSET_SPLITTER = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=150)
@@ -174,20 +177,43 @@ def build_index():
             for f in docx_files:
                 all_docs.extend(parse_asset_docx(f))
 
-    print(f"Embedding {len(all_docs)} blocks + asset chunks using '{EMBED_MODEL}' @ {OLLAMA_HOST}...")
+    total = len(all_docs)
+    print(
+        f"Embedding {total} blocks + asset chunks using '{EMBED_MODEL}' @ {OLLAMA_HOST} "
+        f"in batches of {BATCH_SIZE}..."
+    )
+    # langchain_ollama's OllamaEmbeddings sends each embed_documents() call as a
+    # single batched /api/embed request, so one batch = one round-trip to Ollama.
     embeddings = OllamaEmbeddings(model=EMBED_MODEL, base_url=OLLAMA_HOST)
 
     # PGVector creates the table on first run; use_jsonb=True stores metadata as JSONB.
-    # pre_delete_collection=True does a full rebuild each run.
-    PGVector.from_documents(
-        documents=all_docs,
-        embedding=embeddings,
+    # pre_delete_collection=True wipes the collection here, up front, for a full rebuild.
+    store = PGVector(
+        embeddings=embeddings,
         collection_name=COLLECTION_NAME,
         connection=CONNECTION_STRING,
         use_jsonb=True,
         pre_delete_collection=True,
     )
-    print(f"Done. Indexed {len(all_docs)} chunks into collection '{COLLECTION_NAME}'.")
+
+    # Embed + insert batch by batch so progress is visible in the job log and
+    # work already done lands in the database even if the job dies partway.
+    start = time.monotonic()
+    done = 0
+    for i in range(0, total, BATCH_SIZE):
+        batch = all_docs[i : i + BATCH_SIZE]
+        store.add_documents(batch)
+        done += len(batch)
+        elapsed = time.monotonic() - start
+        rate = done / elapsed if elapsed else 0.0
+        eta = (total - done) / rate if rate else 0.0
+        print(
+            f"  {done}/{total} ({done / total:.0%}) | {rate:.1f} chunks/s | "
+            f"elapsed {elapsed / 60:.1f}m | eta {eta / 60:.1f}m",
+            flush=True,
+        )
+
+    print(f"Done. Indexed {total} chunks into collection '{COLLECTION_NAME}'.")
 
     if GITHUB_OUTPUT:
         with open(GITHUB_OUTPUT, "a", encoding="utf-8") as f:

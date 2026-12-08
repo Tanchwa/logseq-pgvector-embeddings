@@ -37,6 +37,12 @@ inputs:
       have an Ollama server reachable at ollama-host and want to skip setup.
     required: false
     default: "true"
+  batch-size:
+    description: >
+      Number of chunks sent to Ollama per batched embed request and inserted into
+      pgvector per write. Progress is logged after each batch.
+    required: false
+    default: "256"
 
 outputs:
   chunk-count:
@@ -99,6 +105,10 @@ runs:
         PGVECTOR_COLLECTION_NAME: ${{ inputs.collection-name }}
         OLLAMA_EMBED_MODEL: ${{ inputs.embed-model }}
         OLLAMA_HOST: ${{ inputs.ollama-host }}
+        EMBED_BATCH_SIZE: ${{ inputs.batch-size }}
+        # stdout isn't a TTY on runners, so Python block-buffers it by default
+        # and progress lines would only show up when the buffer fills.
+        PYTHONUNBUFFERED: "1"
       run: python "${{ github.action_path }}/build_embeddings.py"
 
 branding:

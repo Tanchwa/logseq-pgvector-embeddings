@@ -62,6 +62,7 @@ so your private workflow doesn't silently pick up unreviewed changes.
 | `embed-model`                 | no       | `nomic-embed-text`      | Ollama embedding model.                                                     |
 | `ollama-host`                 | no       | `http://localhost:11434` | Base URL of the Ollama server to embed against.                           |
 | `manage-ollama`               | no       | `true`                  | Install Ollama + pull `embed-model` on the runner. Set `false` to use an already-running Ollama server at `ollama-host` instead. |
+| `batch-size`                  | no       | `256`                   | Chunks per batched Ollama embed request / pgvector insert. Progress is logged after each batch. |
 
 ## Outputs
 
@@ -85,7 +86,10 @@ so your private workflow doesn't silently pick up unreviewed changes.
 ## Design notes
 
 - Each run does a full rebuild of the collection (`pre_delete_collection=True`).
-  Simple, but means every chunk is re-embedded every time. Fine for small-to-
+  The collection is cleared at the start of the run, then chunks are embedded
+  and inserted in batches of `batch-size`, so the collection is partially
+  populated while a run is in progress. Simple, but means every chunk is
+  re-embedded every time. Fine for small-to-
   medium graphs; if your graph grows large enough that this gets slow, fork
   or extend `build_embeddings.py` to diff changed pages and do incremental
   delete+reinsert instead.
