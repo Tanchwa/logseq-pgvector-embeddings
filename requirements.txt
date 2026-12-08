@@ -1,5 +1,4 @@
 langchain-postgres
-zstandard
 psycopg[binary]
 langchain-community
 langchain-text-splitters
