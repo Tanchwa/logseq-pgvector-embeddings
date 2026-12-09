@@ -63,12 +63,16 @@ so your private workflow doesn't silently pick up unreviewed changes.
 | `ollama-host`                 | no       | `http://localhost:11434` | Base URL of the Ollama server to embed against.                           |
 | `manage-ollama`               | no       | `true`                  | Install Ollama + pull `embed-model` on the runner. Set `false` to use an already-running Ollama server at `ollama-host` instead. |
 | `batch-size`                  | no       | `256`                   | Chunks per batched Ollama embed request / pgvector insert. Progress is logged after each batch. |
+| `force-rebuild`               | no       | `false`                 | If `true`, ignore tracked content hashes, wipe the collection, and re-embed everything from scratch. |
 
 ## Outputs
 
-| Output        | Description                                             |
-| ------------- | -------------------------------------------------------- |
-| `chunk-count` | Number of blocks + asset chunks indexed in this run.      |
+| Output            | Description                                                         |
+| ----------------- | -------------------------------------------------------------------- |
+| `chunk-count`      | Number of blocks + asset chunks embedded in this run.                |
+| `changed-count`    | Number of pages/assets that were new or changed and got re-embedded. |
+| `unchanged-count`  | Number of pages skipped because their content hash hadn't changed.  |
+| `removed-count`    | Number of pages/assets deleted because they no longer exist in the graph. |
 
 ## Requirements
 
@@ -85,15 +89,22 @@ so your private workflow doesn't silently pick up unreviewed changes.
 
 ## Design notes
 
-- Each run does a full rebuild of the collection (`pre_delete_collection=True`).
-  The collection is cleared at the start of the run, then chunks are embedded
-  and inserted in batches of `batch-size`, so the collection is partially
-  populated while a run is in progress. Simple, but means every chunk is
-  re-embedded every time. Fine for small-to-
-  medium graphs; if your graph grows large enough that this gets slow, fork
-  or extend `build_embeddings.py` to diff changed pages and do incremental
-  delete+reinsert instead.
-- Retrieval-time graph expansion (walking `[[links]]` to pull in neighboring
-  pages at query time) is intentionally **not** part of this action -- that's
-  a concern for whatever app queries the resulting pgvector collection, not
-  for the indexing pipeline.
+- **Incremental by default.** Each page/asset's content hash is tracked in a
+  `logseq_sync_state` table in the same database. Only new/changed pages are
+  parsed and re-embedded; unchanged pages are skipped entirely (no Ollama
+  calls); pages/assets removed from the graph have their chunks deleted. A
+  run that times out partway through still leaves completed pages recorded,
+  so the next run picks up wherever it left off instead of starting over.
+  Pass `force-rebuild: true` to wipe the collection and sync state and
+  re-embed everything -- useful after changing the chunking logic itself.
+- **Backlinks.** Every run builds the full `[[link]]` graph across all pages
+  (cheap -- no embedding calls) and stores each page's `backlinks` (which
+  other pages link to it) as chunk metadata, refreshed even on unchanged
+  pages since another page's edit can change who links to you. Like the rest
+  of the graph metadata, backlinks are metadata only -- not injected into the
+  embedded text itself, to avoid polluting a chunk's vector with unrelated
+  pages' content.
+- Retrieval-time graph expansion (walking `[[links]]`/`backlinks` to pull in
+  neighboring pages at query time) is intentionally **not** part of this
+  action -- that's a concern for whatever app queries the resulting pgvector
+  collection, not for the indexing pipeline.

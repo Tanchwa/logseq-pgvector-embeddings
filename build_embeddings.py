@@ -6,6 +6,14 @@ hierarchy, [[links]], #tags and ((block-refs)) as metadata), optionally parses
 PDF/DOCX assets alongside them, embeds everything with an Ollama model, and
 upserts the result into a pgvector-backed collection.
 
+Incremental by default: each page/asset's content hash is tracked in a small
+`logseq_sync_state` table in the same database. Only new/changed pages are
+re-embedded; unchanged pages are skipped entirely; pages/assets removed from
+the graph have their chunks deleted. A page's `backlinks` metadata (which
+other pages link to it) is computed from a full link graph every run and
+refreshed even on unchanged pages, since that's cheap (no embedding calls)
+and can change even when the page's own text didn't.
+
 This script never reads anything outside the paths it's given -- it has no
 knowledge of any particular Logseq graph's content. It's invoked by action.yml
 with paths pointing at whatever repo checked it out, so the graph's content
@@ -19,14 +27,20 @@ Configuration is via environment variables (set by action.yml from its inputs):
   OLLAMA_EMBED_MODEL           default: "nomic-embed-text"
   OLLAMA_HOST                  default: "http://localhost:11434"
   EMBED_BATCH_SIZE             default: 256 (chunks per embed + insert batch)
+  FORCE_REBUILD                default: "false" -- if "true", wipes the collection
+                                and sync state and re-embeds everything from scratch
 """
 
+import hashlib
+import json
 import os
 import re
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
+import psycopg
 from langchain_postgres import PGVector
 from langchain_ollama.embeddings import OllamaEmbeddings
 from langchain_community.document_loaders import PyPDFLoader, Docx2txtLoader
@@ -40,6 +54,7 @@ CONNECTION_STRING = os.environ.get("PGVECTOR_CONNECTION_STRING")
 EMBED_MODEL = os.environ.get("OLLAMA_EMBED_MODEL", "nomic-embed-text")
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
 BATCH_SIZE = int(os.environ.get("EMBED_BATCH_SIZE") or 256)
+FORCE_REBUILD = (os.environ.get("FORCE_REBUILD") or "false").strip().lower() == "true"
 GITHUB_OUTPUT = os.environ.get("GITHUB_OUTPUT")
 
 ASSET_SPLITTER = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=150)
@@ -49,7 +64,20 @@ BLOCK_REF_RE = re.compile(r"\(\(([a-f0-9-]{36})\)\)")
 TAG_RE = re.compile(r"(?<!\[)#([\w/-]+)")
 
 
-def parse_blocks(text, page_name):
+def raw_dsn(connection_string):
+    """psycopg.connect() doesn't understand the '+psycopg' SQLAlchemy dialect suffix."""
+    return re.sub(r"^postgresql\+\w+://", "postgresql://", connection_string)
+
+
+def sha256_text(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sha256_file(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def parse_blocks(text, page_name, backlinks):
     """Split a Logseq page into block-level Documents, each carrying its parent chain."""
     lines = text.splitlines()
     docs = []
@@ -58,6 +86,7 @@ def parse_blocks(text, page_name):
     page_links = LINK_RE.findall(text)
     page_tags = TAG_RE.findall(text)
     page_block_refs = BLOCK_REF_RE.findall(text)
+    backlinks_str = ",".join(sorted(backlinks))
 
     for line in lines:
         stripped = line.lstrip()
@@ -92,6 +121,7 @@ def parse_blocks(text, page_name):
                     "page_links": ",".join(page_links),
                     "page_block_refs": ",".join(page_block_refs),
                     "tags": ",".join(set(page_tags + block_tags)),
+                    "backlinks": backlinks_str,
                 },
             )
         )
@@ -148,6 +178,45 @@ def parse_asset_docx(docx_path):
     return docs
 
 
+def ensure_sync_table(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS logseq_sync_state (
+            collection_name TEXT NOT NULL,
+            key TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (collection_name, key)
+        )
+        """
+    )
+
+
+def get_collection_uuid(cur, collection_name):
+    cur.execute("SELECT uuid FROM langchain_pg_collection WHERE name = %s", (collection_name,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def delete_chunks(cur, collection_uuid, key):
+    cur.execute(
+        "DELETE FROM langchain_pg_embedding WHERE collection_id = %s AND cmetadata->>'page' = %s",
+        (collection_uuid, key),
+    )
+
+
+def update_backlinks(cur, collection_uuid, key, backlinks):
+    cur.execute(
+        """
+        UPDATE langchain_pg_embedding
+        SET cmetadata = jsonb_set(cmetadata, '{backlinks}', %s::jsonb, true)
+        WHERE collection_id = %s AND cmetadata->>'page' = %s
+        """,
+        (json.dumps(",".join(sorted(backlinks))), collection_uuid, key),
+    )
+
+
 def build_index():
     if not LOGSEQ_PATH:
         print("ERROR: LOGSEQ_PATH is not set.", file=sys.stderr)
@@ -161,63 +230,187 @@ def build_index():
         print(f"ERROR: LOGSEQ_PATH '{logseq_path}' does not exist.", file=sys.stderr)
         sys.exit(1)
 
-    all_docs = []
-    for md_file in logseq_path.glob("**/*.md"):
+    # ---- Read every page once: text, content hash, and outgoing [[links]] ----
+    page_texts = {}
+    page_hashes = {}
+    forward_links = {}
+    for md_file in sorted(logseq_path.glob("**/*.md")):
         text = md_file.read_text(encoding="utf-8")
-        all_docs.extend(parse_blocks(text, md_file.stem))
+        page_name = md_file.stem
+        page_texts[page_name] = text
+        page_hashes[page_name] = sha256_text(text)
+        forward_links[page_name] = set(LINK_RE.findall(text))
 
+    # Invert the link graph: backlinks_map[page] = {pages that link to it}
+    backlinks_map = {page: set() for page in page_texts}
+    for src_page, links in forward_links.items():
+        for target in links:
+            if target in backlinks_map:
+                backlinks_map[target].add(src_page)
+
+    # ---- Hash asset files (no backlinks tracking for these) ----
+    asset_files = {}
+    asset_hashes = {}
     if ASSETS_PATH:
         assets_path = Path(ASSETS_PATH)
         if assets_path.exists():
-            pdf_files = list(assets_path.glob("**/*.pdf"))
-            docx_files = list(assets_path.glob("**/*.docx"))
-            print(f"Parsing {len(pdf_files)} PDFs and {len(docx_files)} DOCX files from assets...")
-            for f in pdf_files:
-                all_docs.extend(parse_asset_pdf(f))
-            for f in docx_files:
-                all_docs.extend(parse_asset_docx(f))
+            for f in sorted(assets_path.glob("**/*.pdf")) + sorted(assets_path.glob("**/*.docx")):
+                asset_files[f.stem] = f
+                asset_hashes[f.stem] = sha256_file(f)
+            print(f"Found {len(asset_files)} PDF/DOCX assets.")
 
-    total = len(all_docs)
-    print(
-        f"Embedding {total} blocks + asset chunks using '{EMBED_MODEL}' @ {OLLAMA_HOST} "
-        f"in batches of {BATCH_SIZE}..."
-    )
-    # langchain_ollama's OllamaEmbeddings sends each embed_documents() call as a
-    # single batched /api/embed request, so one batch = one round-trip to Ollama.
     embeddings = OllamaEmbeddings(model=EMBED_MODEL, base_url=OLLAMA_HOST)
 
-    # PGVector creates the table on first run; use_jsonb=True stores metadata as JSONB.
-    # pre_delete_collection=True wipes the collection here, up front, for a full rebuild.
+    # PGVector creates the tables (and the collection row) on first use.
     store = PGVector(
         embeddings=embeddings,
         collection_name=COLLECTION_NAME,
         connection=CONNECTION_STRING,
         use_jsonb=True,
-        pre_delete_collection=True,
+        pre_delete_collection=FORCE_REBUILD,
     )
 
-    # Embed + insert batch by batch so progress is visible in the job log and
-    # work already done lands in the database even if the job dies partway.
-    start = time.monotonic()
-    done = 0
-    for i in range(0, total, BATCH_SIZE):
-        batch = all_docs[i : i + BATCH_SIZE]
-        store.add_documents(batch)
-        done += len(batch)
-        elapsed = time.monotonic() - start
-        rate = done / elapsed if elapsed else 0.0
-        eta = (total - done) / rate if rate else 0.0
-        print(
-            f"  {done}/{total} ({done / total:.0%}) | {rate:.1f} chunks/s | "
-            f"elapsed {elapsed / 60:.1f}m | eta {eta / 60:.1f}m",
-            flush=True,
-        )
+    dsn = raw_dsn(CONNECTION_STRING)
+    changed_pages = []
+    changed_assets = []
+    unchanged_pages = []
+    removed_keys = set()
 
-    print(f"Done. Indexed {total} chunks into collection '{COLLECTION_NAME}'.")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            ensure_sync_table(cur)
+
+            if FORCE_REBUILD:
+                print("FORCE_REBUILD=true -- wiping collection and sync state, re-embedding everything.")
+                cur.execute("DELETE FROM logseq_sync_state WHERE collection_name = %s", (COLLECTION_NAME,))
+                existing = {}
+            else:
+                cur.execute(
+                    "SELECT key, content_hash FROM logseq_sync_state WHERE collection_name = %s",
+                    (COLLECTION_NAME,),
+                )
+                existing = dict(cur.fetchall())
+
+            current_keys = set(page_hashes) | set(asset_hashes)
+            removed_keys = set(existing) - current_keys
+            changed_pages = [p for p in page_hashes if existing.get(p) != page_hashes[p]]
+            changed_assets = [a for a in asset_hashes if existing.get(a) != asset_hashes[a]]
+            unchanged_pages = [p for p in page_hashes if p not in set(changed_pages)]
+
+            print(
+                f"{len(page_hashes)} pages: {len(changed_pages)} new/changed, "
+                f"{len(unchanged_pages)} unchanged."
+            )
+            if asset_hashes:
+                print(f"{len(asset_hashes)} assets: {len(changed_assets)} new/changed.")
+            if removed_keys:
+                print(f"{len(removed_keys)} removed, will delete: {sorted(removed_keys)}")
+
+            collection_uuid = get_collection_uuid(cur, COLLECTION_NAME)
+            if collection_uuid:
+                for key in [*changed_pages, *changed_assets, *sorted(removed_keys)]:
+                    delete_chunks(cur, collection_uuid, key)
+                # Backlinks can change even for pages whose own text didn't --
+                # refresh that metadata field without re-embedding.
+                for page in unchanged_pages:
+                    update_backlinks(cur, collection_uuid, page, backlinks_map[page])
+
+            if removed_keys:
+                cur.execute(
+                    "DELETE FROM logseq_sync_state WHERE collection_name = %s AND key = ANY(%s)",
+                    (COLLECTION_NAME, list(removed_keys)),
+                )
+
+    # ---- Build Documents only for what actually needs (re-)embedding ----
+    all_docs = []
+    for page in changed_pages:
+        all_docs.extend(parse_blocks(page_texts[page], page, backlinks_map[page]))
+    for asset_key in changed_assets:
+        f = asset_files[asset_key]
+        if f.suffix.lower() == ".pdf":
+            all_docs.extend(parse_asset_pdf(f))
+        else:
+            all_docs.extend(parse_asset_docx(f))
+
+    # A page's hash must only be recorded once ALL of its chunks have landed in
+    # the database -- otherwise a run that times out partway leaves pages that
+    # were actually finished still marked "changed" next time, or (worse) marks
+    # a page done before its last batch actually committed. Batches can mix
+    # chunks from several pages, so track per-page completion as batches land.
+    doc_counts = Counter(d.metadata["page"] for d in all_docs)
+    seen_counts = Counter()
+    recorded_keys = set()
+
+    def hash_row(key):
+        if key in page_hashes:
+            return (COLLECTION_NAME, key, "page", page_hashes[key])
+        return (COLLECTION_NAME, key, "asset", asset_hashes[key])
+
+    def record_hashes(conn, keys):
+        if not keys:
+            return
+        with conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO logseq_sync_state (collection_name, key, kind, content_hash, updated_at)
+                VALUES (%s, %s, %s, %s, now())
+                ON CONFLICT (collection_name, key)
+                DO UPDATE SET kind = EXCLUDED.kind, content_hash = EXCLUDED.content_hash, updated_at = now()
+                """,
+                [hash_row(k) for k in keys],
+            )
+
+    total = len(all_docs)
+    if total == 0:
+        print("Nothing new or changed -- collection is already up to date.")
+    else:
+        print(
+            f"Embedding {total} blocks + asset chunks using '{EMBED_MODEL}' @ {OLLAMA_HOST} "
+            f"in batches of {BATCH_SIZE}..."
+        )
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            # Changed pages/assets that produced zero chunks (e.g. an empty
+            # page) will never appear in a batch below -- record them now so
+            # they don't look "changed" forever.
+            record_hashes(conn, [k for k in [*changed_pages, *changed_assets] if doc_counts.get(k, 0) == 0])
+
+            start = time.monotonic()
+            done = 0
+            for i in range(0, total, BATCH_SIZE):
+                batch = all_docs[i : i + BATCH_SIZE]
+                store.add_documents(batch)
+                done += len(batch)
+
+                newly_complete = []
+                for doc in batch:
+                    key = doc.metadata["page"]
+                    seen_counts[key] += 1
+                    if key not in recorded_keys and seen_counts[key] == doc_counts[key]:
+                        recorded_keys.add(key)
+                        newly_complete.append(key)
+                record_hashes(conn, newly_complete)
+
+                elapsed = time.monotonic() - start
+                rate = done / elapsed if elapsed else 0.0
+                eta = (total - done) / rate if rate else 0.0
+                print(
+                    f"  {done}/{total} ({done / total:.0%}) | {rate:.1f} chunks/s | "
+                    f"elapsed {elapsed / 60:.1f}m | eta {eta / 60:.1f}m",
+                    flush=True,
+                )
+
+    print(
+        f"Done. Embedded {total} chunks across {len(changed_pages) + len(changed_assets)} "
+        f"new/changed pages+assets; skipped {len(unchanged_pages)} unchanged; "
+        f"removed {len(removed_keys)} stale."
+    )
 
     if GITHUB_OUTPUT:
         with open(GITHUB_OUTPUT, "a", encoding="utf-8") as f:
-            f.write(f"chunk-count={len(all_docs)}\n")
+            f.write(f"chunk-count={total}\n")
+            f.write(f"changed-count={len(changed_pages) + len(changed_assets)}\n")
+            f.write(f"unchanged-count={len(unchanged_pages)}\n")
+            f.write(f"removed-count={len(removed_keys)}\n")
 
 
 if __name__ == "__main__":

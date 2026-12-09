@@ -43,11 +43,28 @@ inputs:
       pgvector per write. Progress is logged after each batch.
     required: false
     default: "256"
+  force-rebuild:
+    description: >
+      If "true", ignore tracked content hashes, wipe the collection, and
+      re-embed every page/asset from scratch. Default is incremental: only
+      new/changed pages are re-embedded, unchanged pages are skipped, and
+      pages/assets removed from the graph have their chunks deleted.
+    required: false
+    default: "false"
 
 outputs:
   chunk-count:
-    description: "Number of chunks (page blocks + asset chunks) indexed in this run."
+    description: "Number of chunks (page blocks + asset chunks) embedded in this run."
     value: ${{ steps.build.outputs.chunk-count }}
+  changed-count:
+    description: "Number of pages/assets that were new or changed and got re-embedded."
+    value: ${{ steps.build.outputs.changed-count }}
+  unchanged-count:
+    description: "Number of pages that were skipped because their content hash hadn't changed."
+    value: ${{ steps.build.outputs.unchanged-count }}
+  removed-count:
+    description: "Number of pages/assets deleted because they no longer exist in the graph."
+    value: ${{ steps.build.outputs.removed-count }}
 
 runs:
   using: "composite"
@@ -106,6 +123,7 @@ runs:
         OLLAMA_EMBED_MODEL: ${{ inputs.embed-model }}
         OLLAMA_HOST: ${{ inputs.ollama-host }}
         EMBED_BATCH_SIZE: ${{ inputs.batch-size }}
+        FORCE_REBUILD: ${{ inputs.force-rebuild }}
         # stdout isn't a TTY on runners, so Python block-buffers it by default
         # and progress lines would only show up when the buffer fills.
         PYTHONUNBUFFERED: "1"
